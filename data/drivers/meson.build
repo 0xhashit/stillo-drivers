@@ -25,3 +25,4 @@ configure_file(input: 'org.stillo.drivers.policy.in', output: 'org.stillo.driver
                install: true, install_dir: get_option('datadir') / 'polkit-1/actions')
 install_data('drivers.conf', install_dir: get_option('sysconfdir') / 'stillo')
 install_data('org.stillo.Drivers.desktop', install_dir: get_option('datadir') / 'applications')
+install_data('org.stillo.Drivers.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
