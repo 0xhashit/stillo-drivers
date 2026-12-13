@@ -2,15 +2,27 @@
 
 # Stillo Drivers
 
-Finds the hardware, recommends and installs the drivers it needs (Manjaro's mhwd where it exists, Stillo's own rules elsewhere) and keeps kernel modules in step with every installed kernel through a pacman hook. Its page is Settings > Drivers in the Stillo desktop; `sudo stillo-drivers undo` from a text console goes back when a new graphics driver leaves the screen black.
+Finds the hardware, recommends and installs the drivers it needs (Manjaro's mhwd where it exists, Stillo's own rules on Arch) and keeps kernel modules in step with every installed kernel through a pacman hook. Its page is Settings > Drivers. If a new graphics driver leaves the screen black, `sudo stillo-drivers undo` from a text console goes back.
 
 ![Settings > Drivers](docs/readme/st-drivers.webp)
 
-## Build and install
+## Install
+
+On Arch Linux or Manjaro, add Stillo's signed pacman repository once ([four steps on stillo.org](https://stillo.org/packages.html)), then:
+
+    sudo pacman -S stillo-drivers
+
+[Stillo Linux](https://github.com/0xhashit/stillo-linux) comes with it.
+
+## Build from source
 
     meson setup build && meson install -C build
-    makepkg -fi        # Arch and Manjaro: the stillo-drivers package
+    makepkg -fi
 
 How it decides: [docs/DRIVERS.md](docs/DRIVERS.md).
 
-Part of [Stillo](https://github.com/0xhashit/stillo-desktop). The sources sit at `data/drivers`, the same path as in the desktop tree.
+## License
+
+Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Part of [Stillo](https://github.com/0xhashit/stillo-desktop). The sources sit at `data/drivers`, the same path as in the full Stillo tree, so `stillo-linux/tools/assemble-tree` can lay every repository back into one tree.
