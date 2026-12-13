@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc='Stillo Drivers: finds the hardware, installs the drivers it needs and keeps them in step with every kernel (Settings > Drivers)'
 arch=('x86_64')
 url='https://stillo.org'
-license=('custom:unknown')
+license=('Apache-2.0')
 depends=(stillo python pacman pciutils usbutils polkit libnotify systemd)
 makedepends=(meson ninja)
 optdepends=(
@@ -36,4 +36,5 @@ build() {
 
 package() {
   meson install -C "$srcdir/build" --destdir "$pkgdir" --no-rebuild
+  install -Dm644 "$_tree/NOTICE" "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
 }
