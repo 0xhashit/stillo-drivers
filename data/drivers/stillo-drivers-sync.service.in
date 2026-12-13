@@ -1,0 +1,9 @@
+# Started by the pacman hook after a kernel was installed: adds the driver modules that kernel lacks once pacman
+# has finished (it waits for pacman's lock).
+[Unit]
+Description=Stillo Drivers: install the driver modules a new kernel needs
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=@LIBEXEC@/stillo-drivers sync --quiet

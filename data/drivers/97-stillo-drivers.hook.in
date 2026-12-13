@@ -1,0 +1,16 @@
+# After a kernel or a driver module was installed or removed: note kernels that lack their drivers and add them
+# when pacman is done (stillo-drivers-sync.service), or say so when automatic syncing is off.
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Operation = Remove
+Type = Path
+Target = usr/lib/modules/*/vmlinuz
+Target = usr/lib/modules/*/extramodules/*
+Target = usr/lib/modules/*/updates/*
+Target = usr/lib/modules/extramodules-*/*
+
+[Action]
+Description = Checking that every kernel has its drivers...
+When = PostTransaction
+Exec = @LIBEXEC@/stillo-drivers hook

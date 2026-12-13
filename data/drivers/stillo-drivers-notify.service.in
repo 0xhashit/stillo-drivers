@@ -1,0 +1,7 @@
+[Unit]
+Description=Stillo Drivers: show a notice
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=@LIBEXEC@/stillo-drivers notify

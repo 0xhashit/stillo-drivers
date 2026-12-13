@@ -1,0 +1,13 @@
+[Unit]
+Description=Stillo Drivers: look for hardware that needs a driver
+After=local-fs.target
+ConditionPathExists=!/etc/initrd-release
+
+[Service]
+Type=oneshot
+ExecStart=@LIBEXEC@/stillo-drivers scan
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=multi-user.target

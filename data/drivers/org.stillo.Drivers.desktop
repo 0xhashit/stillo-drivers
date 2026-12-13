@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Drivers
+GenericName=Hardware Detection
+Comment=Find the drivers your graphics card, Wi-Fi and other hardware need, and keep them up to date
+Exec=stillo-settings --page drivers
+Icon=application-x-firmware
+Terminal=false
+Categories=Settings;HardwareSettings;System;
+Keywords=driver;hardware;graphics;GPU;NVIDIA;AMD;Intel;firmware;mhwd;Nouveau;
+StartupNotify=true

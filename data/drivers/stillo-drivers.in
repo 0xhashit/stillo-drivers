@@ -1,0 +1,1146 @@
+#!/usr/bin/python3 -I
+"""Stillo Drivers: finds the computer's hardware, recommends drivers, installs them and keeps them in step with the
+installed kernels.
+
+Part of the stillo-drivers package. On Manjaro it uses Manjaro's own hardware database (mhwd) for graphics and
+network drivers; elsewhere (Arch, Stillo Linux) it uses its own rules. Firmware, processor microcode, virtual
+machine tools, Bluetooth and fingerprint readers use Stillo's rules everywhere.
+
+As root (Settings through pkexec, the pacman hook and the timer):
+  install SLOT OPTION     install a graphics or network driver for a device, replacing the one it has
+  extra ID...             install extras (firmware, microcode, guest tools ...)
+  recommended             everything recommended that is missing: drivers for devices that have none, extras,
+                          and the kernel modules a kernel is missing
+  undo                    put back the graphics driver used before the last switch (from a text console when the
+                          screen stays black: sudo stillo-drivers undo)
+  sync                    install the driver modules an installed kernel is missing (linux74-nvidia ...)
+  set auto_sync|notify yes|no
+  hook                    after a pacman transaction: note kernels without their driver, start the sync
+  scan                    at boot and daily: tell the person about new recommendations
+As anyone:
+  status                  key=value lines for Settings
+  notify                  show the pending notice as a desktop notification (the user path unit runs it)
+
+--dry-run (first argument) prints the commands instead of running them, and needs no rights. Jobs print
+"PROGRESS <fraction> <text>" and end with "DONE" or "ERROR <message>", as stillo-updates does.
+"""
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+LIBEXEC = "@LIBEXEC@"
+CONF = "@SYSCONFDIR@/stillo/drivers.conf"
+STATE_DIR = "/var/lib/stillo-drivers"
+RUN_DIR = "/run/stillo-drivers"
+LOG = "/var/log/stillo-drivers.log"
+NVIDIA_GPUS = "/usr/share/nvidia-driver-assistant/supported-gpus/supported-gpus.json"
+
+DRY = False
+ROOT = ""  # a fake /sys and /proc for tests; never honoured as root
+FAKE_INSTALLED = FAKE_REPO = None
+if os.geteuid() != 0:
+    ROOT = os.environ.get("STILLO_DRIVERS_ROOT", "")
+    if os.environ.get("STILLO_DRIVERS_INSTALLED"):
+        FAKE_INSTALLED = os.environ["STILLO_DRIVERS_INSTALLED"]
+    if os.environ.get("STILLO_DRIVERS_REPO"):
+        FAKE_REPO = os.environ["STILLO_DRIVERS_REPO"]
+    if os.environ.get("STILLO_DRIVERS_RUN"):
+        RUN_DIR = os.environ["STILLO_DRIVERS_RUN"]
+FORCE_BACKEND = os.environ.get("STILLO_DRIVERS_BACKEND", "") if os.geteuid() != 0 else ""
+
+
+def out(line):
+    print(line, flush=True)
+
+
+def progress(fraction, text):
+    out(f"PROGRESS {fraction:.2f} {text}")
+
+
+def die(message):
+    out(f"ERROR {message}")
+    print(f"stillo-drivers: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def log(line):
+    if DRY:
+        return
+    try:
+        with open(LOG, "a") as f:
+            f.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S%z')} {line}\n")
+    except OSError:
+        pass
+
+
+def need_root():
+    if not DRY and os.geteuid() != 0:
+        die("This needs administrator rights.")
+
+
+def read(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def run(argv, check=True, quiet=False):
+    """Runs a command that changes the system, or prints it in a dry run. Output goes to the log."""
+    if DRY:
+        out("RUN " + shlex.join(argv))
+        return True
+    log("run " + shlex.join(argv))
+    with open(LOG, "a") as f:
+        rc = subprocess.call(argv, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+    if rc != 0 and check and not quiet:
+        log(f"failed ({rc}): {shlex.join(argv)}")
+    return rc == 0
+
+
+def capture(argv):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def chroot():
+    return subprocess.call(["systemd-detect-virt", "--chroot", "--quiet"]) == 0
+
+
+def virt():
+    if ROOT:
+        return read(f"{ROOT}/virt", "none")
+    return capture(["systemd-detect-virt", "--vm"]).strip() or "none"
+
+
+# ---- settings ----------------------------------------------------------------------------------------------
+
+def conf():
+    c = {"auto_sync": "yes", "notify": "yes"}
+    for line in read(CONF).splitlines():
+        k, _, v = line.partition("=")
+        if k in c and v in ("yes", "no"):
+            c[k] = v
+    return c
+
+
+def conf_set(key, value):
+    lines = [l for l in read(CONF).splitlines() if not l.startswith(key + "=")]
+    lines.append(f"{key}={value}")
+    if DRY:
+        out(f"RUN set {key}={value} in {CONF}")
+        return
+    os.makedirs(os.path.dirname(CONF), exist_ok=True)
+    tmp = CONF + ".new"
+    with open(tmp, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, CONF)
+
+
+def state():
+    s = {}
+    for line in read(f"{STATE_DIR}/state").splitlines():
+        k, _, v = line.partition("=")
+        s[k] = v
+    return s
+
+
+def state_set(**values):
+    if DRY:
+        return
+    s = state()
+    s.update({k: str(v) for k, v in values.items()})
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = f"{STATE_DIR}/.state"
+    with open(tmp, "w") as f:
+        f.write("".join(f"{k}={v}\n" for k, v in s.items()))
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, f"{STATE_DIR}/state")
+
+
+def write_run(name, text):
+    """A small file in /run: the restart flag and the notice for the user unit."""
+    if DRY:
+        out(f"RUN write {RUN_DIR}/{name}")
+        return
+    os.makedirs(RUN_DIR, exist_ok=True)
+    tmp = f"{RUN_DIR}/.{name}"
+    with open(tmp, "w") as f:
+        f.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, f"{RUN_DIR}/{name}")
+
+
+def post_notice(kind, title, body):
+    write_run("notice", f"kind={kind}\ntitle={title}\nbody={body}\nid={int(time.time())}\n")
+
+
+def need_restart(detail):
+    write_run("restart", f"need=driver\ndetail={detail}\nsince={int(time.time())}\n")
+    # Software Update (stillo-updates) shows one restart prompt for everything.
+    updates = f"{LIBEXEC}/stillo-updates"
+    if not DRY and os.access(updates, os.X_OK):
+        subprocess.call([updates, "mark", "quiet"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---- packages ----------------------------------------------------------------------------------------------
+
+_installed = _repo = None
+
+
+def installed_set():
+    global _installed
+    if _installed is None:
+        text = read(FAKE_INSTALLED) if FAKE_INSTALLED else capture(["pacman", "-Qq"])
+        _installed = set(text.split())
+    return _installed
+
+
+def repo_set():
+    global _repo
+    if _repo is None:
+        text = read(FAKE_REPO) if FAKE_REPO else capture(["pacman", "-Slq"])
+        _repo = set(text.split())
+    return _repo
+
+
+def installed(pkg):
+    return pkg in installed_set()
+
+
+def in_repo(pkg):
+    return pkg in repo_set()
+
+
+def have_yay():
+    return any(os.access(f"{d}/yay", os.X_OK) for d in ("/usr/bin", "/usr/local/bin"))
+
+
+KERNEL_RE = re.compile(r"^linux(-lts|-zen|-hardened|-rt|-rt-lts|\d+(-rt)?)?$")
+
+
+def kernels():
+    return sorted(p for p in installed_set() if KERNEL_RE.match(p))
+
+
+def multilib():
+    return installed("lib32-mesa") or installed("steam") or installed("lib32-vulkan-icd-loader")
+
+
+def wait_for_pacman():
+    for _ in range(240):
+        if not os.path.exists("/var/lib/pacman/db.lck"):
+            return True
+        time.sleep(5)
+    return False
+
+
+def pacman_install(pkgs, replace_conflicts=False):
+    """Installs from the package lists pacman already has (no -y: that would be a partial upgrade)."""
+    argv = ["pacman", "-S", "--needed", "--noconfirm", "--noprogressbar"]
+    if replace_conflicts:
+        argv.append("--ask=4")  # answer yes to "remove the conflicting package?"
+    if chroot():  # the installer runs this in the new system, where there is no logind to ask
+        return run(argv + list(pkgs))
+    return run(["systemd-inhibit", "--what=shutdown:sleep", "--who=Drivers", "--why=Installing drivers"] + argv + list(pkgs))
+
+
+# ---- hardware ----------------------------------------------------------------------------------------------
+
+def pci_names():
+    names = {}
+    if ROOT:
+        for line in read(f"{ROOT}/names").splitlines():
+            f = line.split("\t")
+            if len(f) >= 4:
+                names[f[0]] = (f[1], f[2], f[3])
+        return names
+    for line in capture(["lspci", "-mm", "-D"]).splitlines():
+        try:
+            f = shlex.split(line)
+        except ValueError:
+            continue
+        if len(f) >= 4:
+            names[f[0]] = (f[1], f[2], f[3])
+    return names
+
+
+def tidy_vendor(v):
+    v = re.sub(r"\s+(Inc\.\s+)?and subsidiaries", "", v)
+    v = re.sub(r"\b(Corporation|Corp\.|Inc\.|Co\.,? Ltd\.?|Ltd\.|Technology|Semiconductor Co\.)", "", v)
+    v = v.replace("Advanced Micro Devices, , [AMD/ATI]", "AMD").replace("[AMD/ATI]", "").replace("[AMD]", "")
+    return re.sub(r"\s+", " ", v).strip(" ,.-")
+
+
+def tidy_model(m, kind):
+    # Graphics cards: "GA102 [GeForce RTX 3080 Ti]" -> "GeForce RTX 3080 Ti"; other chips keep their name.
+    b = re.search(r"\[([^\]]+)\]\s*$", m)
+    if b and kind == "gpu":
+        return b.group(1)
+    return re.sub(r"\s*\[[^\]]+\]\s*$", "", m) or m
+
+
+def driver_of(path):
+    link = os.path.join(path, "driver")
+    return os.path.basename(os.readlink(link)) if os.path.islink(link) else ""
+
+
+def pci_devices():
+    base = f"{ROOT}/sys/bus/pci/devices"
+    names = pci_names()
+    devices = []
+    try:
+        slots = sorted(os.listdir(base))
+    except OSError:
+        slots = []
+    for slot in slots:
+        p = os.path.join(base, slot)
+        cls = read(f"{p}/class", "0x000000")[2:6]
+        vendor = read(f"{p}/vendor")[2:]
+        device = read(f"{p}/device")[2:]
+        cname, vname, mname = names.get(slot, ("", "", ""))
+        kind = {"0300": "gpu", "0302": "gpu", "0380": "gpu", "0200": "ethernet", "0280": "wifi",
+                "0401": "audio", "0403": "audio", "0c03": "usb", "0108": "storage", "0106": "storage",
+                "0104": "storage", "0d11": "bluetooth"}.get(cls, "other")
+        devices.append({"slot": slot, "bus": "pci", "class": cls, "kind": kind, "vendor": vendor, "device": device,
+                        "vendor_name": tidy_vendor(vname) or vendor, "model": tidy_model(mname, kind) if mname else device,
+                        "class_name": cname, "driver": driver_of(p)})
+    return devices
+
+
+def usb_names():
+    """{(vendor, product): (vendor name, product name)} for the attached devices, from hwdata's usb.ids."""
+    names = {}
+    if ROOT:
+        return names
+    vendor = vname = None
+    try:
+        with open("/usr/share/hwdata/usb.ids", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("C "):
+                    break
+                if not line.strip() or line.startswith("#"):
+                    continue
+                if not line.startswith("\t"):
+                    vendor, _, vname = line.strip().partition("  ")
+                elif not line.startswith("\t\t") and vendor:
+                    pid, _, pname = line.strip().partition("  ")
+                    names[(vendor, pid)] = (vname, pname)
+                    names.setdefault((vendor, ""), (vname, ""))
+    except OSError:
+        pass
+    return names
+
+
+FINGERPRINT_VENDORS = {"27c6", "138a", "06cb", "1c7a", "2808", "10a5", "298d"}
+
+
+def usb_devices():
+    base = f"{ROOT}/sys/bus/usb/devices"
+    devices = []
+    names = usb_names()
+    try:
+        entries = sorted(os.listdir(base))
+    except OSError:
+        entries = []
+    for name in entries:
+        if ":" in name or name.startswith("usb"):
+            continue
+        p = os.path.join(base, name)
+        vendor, product = read(f"{p}/idVendor"), read(f"{p}/idProduct")
+        if not vendor:
+            continue
+        classes, drivers = set(), []
+        for sub in entries:
+            if sub.startswith(name + ":"):
+                classes.add(read(f"{base}/{sub}/bInterfaceClass"))
+                d = driver_of(f"{base}/{sub}")
+                if d and d not in drivers:
+                    drivers.append(d)
+        kind = "usb"
+        if "e0" in classes:
+            kind = "bluetooth"
+        elif "0e" in classes:
+            kind = "camera"
+        elif "01" in classes:
+            kind = "audio"
+        elif "03" in classes:
+            kind = "input"
+        elif vendor in FINGERPRINT_VENDORS and classes <= {"ff", ""}:
+            kind = "fingerprint"
+        elif "09" in classes:
+            continue  # hubs
+        known_vendor, known_product = names.get((vendor, product), names.get((vendor, ""), ("", "")))
+        vname = tidy_vendor(read(f"{p}/manufacturer") or known_vendor) or vendor
+        if not re.search(r"[A-Za-z]{2}", vname):
+            vname = tidy_vendor(known_vendor) or vendor
+        model = read(f"{p}/product") or known_product or f"{vendor}:{product}"
+        if kind == "bluetooth" and not read(f"{p}/product"):
+            model = known_product or "Bluetooth adapter"
+        devices.append({"slot": "usb-" + name, "bus": "usb", "kind": kind, "vendor": vendor, "device": product,
+                        "vendor_name": vname, "model": model,
+                        "class_name": "", "driver": ", ".join(drivers)})
+    return devices
+
+
+def cpu():
+    vendor = model = ""
+    for line in read(f"{ROOT}/proc/cpuinfo").splitlines():
+        k, _, v = line.partition(":")
+        k = k.strip()
+        if k == "vendor_id" and not vendor:
+            vendor = v.strip()
+        elif k == "model name" and not model:
+            model = re.sub(r"\s+", " ", v.strip())
+    return vendor, model
+
+
+# ---- NVIDIA generations ------------------------------------------------------------------------------------
+
+_nv = None
+
+
+def nvidia_support(devid):
+    """'open' for Turing and newer (nvidia-open), '580', '470' for the legacy branches that still build on current
+    kernels, or 'none' (older: only Nouveau). NVIDIA's own list when nvidia-driver-assistant is installed, else
+    PCI ID ranges."""
+    global _nv
+    if _nv is None:
+        _nv = {}
+        try:
+            with open(NVIDIA_GPUS) as f:
+                for c in json.load(f).get("chips", []):
+                    d = c.get("devid", "").lower().replace("0x", "")
+                    branch = c.get("legacybranch", "")
+                    v = "open" if (not branch and "kernelopen" in c.get("features", [])) else \
+                        "580" if branch.startswith("580") else "470" if branch.startswith("470") else \
+                        "closed" if not branch else "none"
+                    _nv.setdefault(d, v)
+        except (OSError, ValueError):
+            pass
+    d = devid.lower()
+    if d in _nv:
+        return _nv[d]
+    n = int(d, 16)
+    if n >= 0x1E00:
+        return "open"
+    if 0x1340 <= n < 0x1E00:
+        return "580"
+    if 0x0FC0 <= n <= 0x103F or 0x1180 <= n <= 0x12BF:
+        return "470"
+    return "none"
+
+
+# ---- options: what can drive a device ----------------------------------------------------------------------
+
+def option(oid, title, detail, kind, pkgs, recommended=False, installed_check=None, remove=(), active=False,
+           graphics=True, mhwd=None):
+    pkgs = [p for p in pkgs if p]
+    missing = [p for p in pkgs if not installed(p)]
+    unavailable = [p for p in missing if not in_repo(p)]
+    flags = []
+    if recommended:
+        flags.append("recommended")
+    is_installed = installed_check() if installed_check else not missing
+    if is_installed:
+        flags.append("installed")
+    if active:
+        flags.append("active")
+    if unavailable and not is_installed:
+        flags.append("aur" if have_yay() else "unavailable")
+    return {"id": oid, "title": title, "detail": detail, "kind": kind, "pkgs": pkgs, "flags": flags,
+            "remove": list(remove), "graphics": graphics, "mhwd": mhwd}
+
+
+NVIDIA_STACK = re.compile(r"^(lib32-)?(nvidia(-open)?(-lts|-dkms)?|nvidia-(utils|settings|prime)|opencl-nvidia|"
+                          r"libva-nvidia-driver|nvidia-(580|470)xx-(dkms|utils|settings)|lib32-nvidia-(580|470)xx-utils|"
+                          r"lib32-opencl-nvidia|opencl-nvidia-(580|470)xx|linux\d+-nvidia(-open)?(-580xx|-470xx)?)$")
+
+
+def nvidia_modules():
+    """The NVIDIA kernel module packages for the installed kernels: the prebuilt ones for linux and linux-lts,
+    DKMS (with headers) when another kernel is installed."""
+    ks = kernels()
+    if ks and all(k in ("linux", "linux-lts") for k in ks):
+        return ["nvidia-open" if k == "linux" else "nvidia-open-lts" for k in ks]
+    return ["nvidia-open-dkms"] + [f"{k}-headers" for k in ks]
+
+
+def gpu_options(dev, gpus):
+    v, d, drv = dev["vendor"], dev["device"], dev["driver"]
+    hybrid = len(gpus) > 1
+    lib32 = multilib()
+    opts = []
+    if v == "10de":
+        sup = nvidia_support(d)
+        nv_active = drv == "nvidia"
+        current_stack = [p for p in installed_set() if NVIDIA_STACK.match(p)]
+        if sup in ("open", "closed"):
+            pkgs = nvidia_modules() + ["nvidia-utils", "nvidia-settings", "libva-nvidia-driver",
+                                       "lib32-nvidia-utils" if lib32 else "", "nvidia-prime" if hybrid else ""]
+            if sup == "closed":
+                pkgs = [p.replace("nvidia-open", "nvidia") for p in pkgs]
+            opts.append(option("nvidia", "NVIDIA", "NVIDIA's own driver: the best speed, CUDA, NVENC and G-Sync.",
+                               "proprietary", pkgs, recommended=True, active=nv_active,
+                               installed_check=lambda: installed("nvidia-utils"),
+                               remove=[p for p in current_stack if p not in pkgs]))
+        elif sup in ("580", "470"):
+            b = sup + "xx"
+            pkgs = [f"nvidia-{b}-dkms", f"nvidia-{b}-utils", f"nvidia-{b}-settings",
+                    f"lib32-nvidia-{b}-utils" if lib32 else ""] + [f"{k}-headers" for k in kernels()]
+            o = option("nvidia-" + b, f"NVIDIA {sup} (older cards)",
+                       f"The last NVIDIA driver for this card. It is built for each kernel (DKMS) and gets fixes only.",
+                       "proprietary", pkgs, active=nv_active, installed_check=lambda: installed(f"nvidia-{b}-utils"),
+                       remove=[p for p in current_stack if p not in pkgs])
+            # Recommended only when the distribution packages it: drivers from the AUR break with new kernels.
+            if "aur" not in o["flags"] and "unavailable" not in o["flags"]:
+                o["flags"].insert(0, "recommended")
+            opts.append(o)
+        free_rec = not any("recommended" in o["flags"] for o in opts)
+        opts.append(option("nouveau", "Open source (Nouveau and NVK)",
+                           "Comes with Linux and needs no updates of its own. Slower in games on older cards.",
+                           "free", ["mesa", "vulkan-nouveau", "lib32-mesa" if lib32 else "", "lib32-vulkan-nouveau" if lib32 else ""],
+                           recommended=free_rec, active=drv == "nouveau",
+                           remove=[p for p in current_stack]))
+    elif v == "1002":
+        vk = drv != "radeon"
+        opts.append(option("amd", "AMD open source (Mesa)",
+                           "Graphics, Vulkan and video decoding for AMD cards. Updated with the system.", "free",
+                           ["mesa", "vulkan-radeon" if vk else "", "lib32-mesa" if lib32 else "",
+                            "lib32-vulkan-radeon" if lib32 and vk else ""], recommended=True,
+                           active=drv in ("amdgpu", "radeon")))
+    elif v == "8086":
+        old = int(d, 16) < 0x1600 or 0x0F00 <= int(d, 16) <= 0x0FFF
+        opts.append(option("intel", "Intel open source (Mesa)",
+                           "Graphics, Vulkan and video decoding for Intel graphics. Updated with the system.", "free",
+                           ["mesa", "vulkan-intel", "libva-intel-driver" if old else "intel-media-driver",
+                            "lib32-mesa" if lib32 else "", "lib32-vulkan-intel" if lib32 else ""], recommended=True,
+                           active=drv in ("i915", "xe")))
+    elif v in ("1af4", "1b36", "15ad", "80ee", "1234"):
+        opts.append(option("virtual", "Virtual machine graphics (Mesa)",
+                           "The graphics of the virtual machine, drawn by its host.", "free",
+                           ["mesa", "lib32-mesa" if lib32 else ""], recommended=True, active=bool(drv)))
+    return opts
+
+
+# ---- mhwd (Manjaro) ----------------------------------------------------------------------------------------
+
+MHWD_TITLES = {
+    "video-nvidia": ("NVIDIA", "NVIDIA's own driver: the best speed, CUDA, NVENC and G-Sync."),
+    "video-nvidia-580xx": ("NVIDIA 580 (older cards)", "The last NVIDIA driver for Maxwell, Pascal and Volta cards."),
+    "video-nvidia-470xx": ("NVIDIA 470 (Kepler cards)", "An old NVIDIA driver for Kepler cards; fixes only."),
+    "video-nvidia-390xx": ("NVIDIA 390 (Fermi cards)", "A very old NVIDIA driver; it may not build on new kernels."),
+    "video-linux": ("Open source (Mesa)", "The drivers that come with Linux: Nouveau and NVK for NVIDIA, AMDGPU, Intel."),
+    "video-modesetting": ("Basic (modesetting)", "Only the display, without 3D acceleration by a vendor driver."),
+    "video-vesa": ("Safe fallback (VESA)", "A basic picture for troubleshooting; very slow."),
+    "video-virtualmachine": ("Virtual machine", "Graphics and tools for running inside a virtual machine."),
+    "network-broadcom-wl": ("Broadcom wl", "Broadcom's own Wi-Fi driver for cards the open driver does not run."),
+    "network-r8168": ("Realtek r8168", "Realtek's own Ethernet driver, for cards that drop the link with r8169."),
+}
+
+
+def strip_ansi(s):
+    return re.sub(r"\x1b\[[0-9;]*m", "", s)
+
+
+def mhwd_configs():
+    """{slot: {"installed": [cfg], "available": [cfg]}} with cfg = {name, info, priority, free}."""
+    result = {}
+    if FORCE_BACKEND == "mhwd-fake" and ROOT:
+        text = read(f"{ROOT}/mhwd.txt")
+    else:
+        text = capture(["mhwd", "-l", "-d", "--pci"])
+    slot = section = None
+    cfg = None
+    for raw in strip_ansi(text).splitlines():
+        line = raw.strip()
+        m = re.match(r"> PCI Device: \S*/([0-9a-f:.]+) \(", line)
+        if m:
+            slot = m.group(1)
+            result.setdefault(slot, {"installed": [], "available": []})
+            section = None
+            continue
+        if line.startswith("> INSTALLED"):
+            section = "installed"
+            continue
+        if line.startswith("> AVAILABLE"):
+            section = "available"
+            continue
+        if line.startswith("> Installed PCI configs"):
+            slot = section = None
+            continue
+        if not slot or not section:
+            continue
+        k, _, v = line.partition(":")
+        v = v.strip()
+        if k == "NAME":
+            cfg = {"name": v, "info": "", "priority": 0, "free": False}
+            lst = result[slot][section]
+            if not any(c["name"] == v for c in lst):
+                lst.append(cfg)
+        elif cfg and k == "INFO":
+            cfg["info"] = v
+        elif cfg and k == "PRIORITY":
+            cfg["priority"] = int(v) if v.isdigit() else 0
+        elif cfg and k == "FREEDRIVER":
+            cfg["free"] = v == "true"
+    return result
+
+
+def mhwd_options(dev, cfgs):
+    c = cfgs.get(dev["slot"])
+    if not c:
+        return []
+    inst = {x["name"] for x in c["installed"]}
+    avail = sorted(c["available"], key=lambda x: -x["priority"])
+    nonfree = [x for x in avail if not x["free"]]
+    best = (nonfree or avail)[0]["name"] if avail else None
+    drv = dev["driver"]
+    opts = []
+    for x in avail:
+        title, detail = MHWD_TITLES.get(x["name"], (x["name"], x["info"]))
+        flags = []
+        if x["name"] == best:
+            flags.append("recommended")
+        if x["name"] in inst:
+            flags.append("installed")
+            if drv and (("nvidia" in x["name"]) == (drv == "nvidia")):
+                flags.append("active")
+        graphics = x["name"].startswith(("video-", "hybrid-"))
+        opts.append({"id": x["name"], "title": title, "detail": detail, "kind": "free" if x["free"] else "proprietary",
+                     "pkgs": [], "flags": flags, "remove": [], "graphics": graphics, "mhwd": x["name"],
+                     "replaces": [n for n in inst if n != x["name"] and graphics and n.startswith(("video-", "hybrid-"))]})
+    return opts
+
+
+def backend():
+    if FORCE_BACKEND in ("stillo", "mhwd", "mhwd-fake"):
+        return "mhwd" if FORCE_BACKEND.startswith("mhwd") else "stillo"
+    return "mhwd" if os.access("/usr/bin/mhwd", os.X_OK) else "stillo"
+
+
+# ---- extras ------------------------------------------------------------------------------------------------
+
+FIRMWARE = {"8086": "linux-firmware-intel", "10ec": "linux-firmware-realtek", "14c3": "linux-firmware-mediatek",
+            "168c": "linux-firmware-atheros", "17cb": "linux-firmware-atheros", "14e4": "linux-firmware-broadcom",
+            "1002": "linux-firmware-amdgpu", "10de": "linux-firmware-nvidia", "0bda": "linux-firmware-realtek",
+            "0e8d": "linux-firmware-mediatek", "8087": "linux-firmware-intel", "13d3": "linux-firmware-mediatek"}
+BROADCOM_WL = {"0576", "4311", "4312", "4313", "4315", "4328", "4329", "432a", "432b", "432c", "432d", "4353",
+               "4357", "4358", "4359", "4365", "435a", "4727", "a99d", "43b1", "43a0"}
+
+
+def extra(eid, title, detail, pkgs, recommended=True, services=(), for_slot=""):
+    pkgs = [p for p in pkgs if p]
+    missing = [p for p in pkgs if not installed(p)]
+    flags = []
+    if recommended:
+        flags.append("recommended")
+    if not missing:
+        flags.append("installed")
+    elif any(not in_repo(p) for p in missing):
+        flags.append("aur" if have_yay() else "unavailable")
+    return {"id": eid, "title": title, "detail": detail, "pkgs": pkgs, "flags": flags, "services": list(services),
+            "slot": for_slot}
+
+
+def extras(devices, gpus, be):
+    xs = []
+    vendor, _ = cpu()
+    if vendor == "GenuineIntel":
+        xs.append(extra("intel-ucode", "Intel processor updates",
+                        "Microcode from Intel that fixes processor bugs and security problems; loaded at every start.",
+                        ["intel-ucode"]))
+    elif vendor == "AuthenticAMD":
+        xs.append(extra("amd-ucode", "AMD processor updates",
+                        "Microcode from AMD that fixes processor bugs and security problems; loaded at every start.",
+                        ["amd-ucode"]))
+    # Firmware: Arch splits linux-firmware by vendor. With the whole set installed there is nothing to add.
+    if not installed("linux-firmware"):
+        seen = set()
+        for dv in devices:
+            fw = FIRMWARE.get(dv["vendor"])
+            if dv["kind"] in ("gpu", "wifi", "ethernet", "bluetooth") and fw and fw not in seen:
+                seen.add(fw)
+                xs.append(extra("fw-" + fw[len("linux-firmware-"):], f"{dv['vendor_name']} firmware",
+                                f"Firmware that {dv['model']} loads when it starts.", [fw], for_slot=dv["slot"]))
+    for dv in devices:
+        if dv["kind"] == "audio" and dv["driver"].startswith(("sof-audio", "snd_sof")):
+            xs.append(extra("sof-firmware", "Sound Open Firmware",
+                            "Laptop sound chips (speakers and built-in microphones) need it to make any sound.",
+                            ["sof-firmware", "alsa-ucm-conf"], for_slot=dv["slot"]))
+            break
+    if be == "stillo":
+        for dv in devices:
+            if dv["vendor"] == "14e4" and dv["device"].lower() in BROADCOM_WL and dv["kind"] == "wifi" and \
+                    dv["driver"] not in ("brcmfmac", "brcmsmac", "b43", "bcma-pci-bridge"):
+                # Arch has only the DKMS build now; Manjaro-style repositories may still have broadcom-wl for linux.
+                pkg = "broadcom-wl" if kernels() == ["linux"] and in_repo("broadcom-wl") else "broadcom-wl-dkms"
+                xs.append(extra("broadcom-wl", "Broadcom Wi-Fi driver",
+                                "Broadcom's own driver: this Wi-Fi card does not work with the open drivers.",
+                                [pkg] + ([f"{k}-headers" for k in kernels()] if pkg.endswith("dkms") else []),
+                                for_slot=dv["slot"]))
+                break
+        nv = [g for g in gpus if g["vendor"] == "10de"]
+        if nv and len(gpus) > 1:
+            xs.append(extra("switcheroo", "Switch between graphics chips",
+                            "Lets apps start on the faster graphics card when you choose it.",
+                            ["switcheroo-control"], services=["switcheroo-control.service"]))
+    v = virt()
+    if v in ("kvm", "qemu"):
+        xs.append(extra("qemu-guest", "Virtual machine tools (QEMU/KVM)",
+                        "Copy and paste with the host, screen size that follows the window, and a clean shutdown.",
+                        ["qemu-guest-agent", "spice-vdagent"]))
+    elif v == "oracle":
+        xs.append(extra("vbox-guest", "VirtualBox Guest Additions",
+                        "Copy and paste with the host, shared folders and a screen size that follows the window.",
+                        ["virtualbox-guest-utils"], services=["vboxservice.service"]))
+    elif v == "vmware":
+        xs.append(extra("vmware-guest", "VMware tools",
+                        "Copy and paste with the host, shared folders and a screen size that follows the window.",
+                        ["open-vm-tools"], services=["vmtoolsd.service", "vmware-vmblock-fuse.service"]))
+    if any(dv["kind"] == "bluetooth" for dv in devices) or os.path.isdir(f"{ROOT}/sys/class/bluetooth/hci0"):
+        xs.append(extra("bluetooth", "Bluetooth",
+                        "The Bluetooth service, for headphones, mice, keyboards and phones.",
+                        ["bluez"], services=["bluetooth.service"]))
+    for dv in devices:
+        # The FaceTime HD camera of MacBooks from 2013 to 2015 (PCIe, not USB) has only an out-of-tree driver.
+        if dv["vendor"] == "14e4" and dv["device"].lower() == "1570":
+            xs.append(extra("facetimehd", "FaceTime HD camera",
+                            "The driver for this Mac's built-in camera, from the AUR. It is rebuilt for each kernel.",
+                            ["facetimehd-dkms", "facetimehd-firmware"] + [f"{k}-headers" for k in kernels()],
+                            recommended=False, for_slot=dv["slot"]))
+            break
+    for dv in devices:
+        if dv["kind"] == "fingerprint":
+            xs.append(extra("fingerprint", "Fingerprint reader",
+                            f"Sign in and unlock with {dv['model']} (set up in a terminal with fprintd-enroll).",
+                            ["fprintd", "libfprint"], recommended=False, for_slot=dv["slot"]))
+            break
+    return xs
+
+
+# ---- kernels without their modules ------------------------------------------------------------------------
+
+DKMS_DRIVER = re.compile(r"nvidia|broadcom|r8168|r8125|virtualbox|v4l2loopback|zfs|evdi|acpi_call|xone|xpadneo|vhba|"
+                         r"rtl88|8812|88x2|tuxedo|ryzen_smu|it87|nct67|asus|hid-|vmware")
+
+
+def gaps():
+    """[(kernel, [packages], why)]: driver modules that one kernel has and another lacks."""
+    result = []
+    ks = kernels()
+    inst = installed_set()
+    numbered = [k for k in ks if re.match(r"^linux\d+", k)]
+    # DKMS drivers build for every kernel that has headers (wireguard-dkms is obsolete: Linux has WireGuard).
+    dkms = any(DKMS_DRIVER.search(p) for p in inst if p.endswith("-dkms"))
+    if numbered:
+        # Manjaro: linux73-nvidia-open, linux73-virtualbox-host-modules ... for linux73; each kernel gets the same.
+        suffixes = set()
+        for p in inst:
+            m = re.match(r"^(linux\d+(?:-rt)?)-(.+)$", p)
+            if m and m.group(1) in ks and (m.group(2) != "headers" or dkms):
+                suffixes.add(m.group(2))
+        for k in numbered:
+            want = [f"{k}-{s}" for s in sorted(suffixes) if not installed(f"{k}-{s}") and in_repo(f"{k}-{s}")]
+            if want:
+                result.append((k, want, "Drivers the other kernels have"))
+    if installed("nvidia-utils") and not installed("nvidia-open-dkms") and not installed("nvidia-dkms"):
+        for k, mod in (("linux", "nvidia-open"), ("linux-lts", "nvidia-open-lts")):
+            if k in ks and not installed(mod) and not installed(mod.replace("-open", "")) and in_repo(mod):
+                result.append((k, [mod], "The NVIDIA driver"))
+    if dkms:
+        for k in ks:
+            if not re.match(r"^linux\d+", k) and not installed(f"{k}-headers") and in_repo(f"{k}-headers"):
+                result.append((k, [f"{k}-headers"], "Headers to build DKMS drivers"))
+    return result
+
+
+# ---- the whole picture -------------------------------------------------------------------------------------
+
+def survey():
+    be = backend()
+    pci = pci_devices()
+    usb = usb_devices()
+    gpus = [d for d in pci if d["kind"] == "gpu"]
+    cfgs = mhwd_configs() if be == "mhwd" else {}
+    options = {}
+    for dv in pci:
+        opts = mhwd_options(dv, cfgs) if be == "mhwd" else (gpu_options(dv, gpus) if dv["kind"] == "gpu" else [])
+        if opts:
+            options[dv["slot"]] = opts
+    devices = pci + usb
+    return {"backend": be, "devices": devices, "options": options, "extras": extras(devices, gpus, be),
+            "gaps": gaps(), "cpu": cpu()}
+
+
+def missing_recommended(s):
+    """What "Install Recommended" would do: drivers for devices that have none installed, extras, gaps."""
+    todo_opts, todo_extras = [], []
+    for slot, opts in s["options"].items():
+        if any("installed" in o["flags"] for o in opts if o["graphics"] or o["mhwd"]):
+            continue
+        for o in opts:
+            if "recommended" in o["flags"] and not ({"aur", "unavailable"} & set(o["flags"])):
+                todo_opts.append((slot, o))
+    for x in s["extras"]:
+        if "recommended" in x["flags"] and "installed" not in x["flags"] and not ({"aur", "unavailable"} & set(x["flags"])):
+            todo_extras.append(x)
+    return todo_opts, todo_extras
+
+
+def clean(t):
+    return str(t).replace("\t", " ").replace("\n", " ")
+
+
+def cmd_status():
+    s = survey()
+    c = conf()
+    out(f"backend={s['backend']}")
+    osr = dict(re.findall(r'^(\w+)="?([^"\n]*)"?$', read("/etc/os-release"), re.M))
+    out(f"distro={osr.get('PRETTY_NAME', 'Linux')}")
+    out(f"auto_sync={c['auto_sync']}")
+    out(f"notify={c['notify']}")
+    out(f"cpu={s['cpu'][1]}")
+    out(f"kernels={' '.join(kernels())}")
+    out(f"running_kernel={os.uname().release}")
+    out(f"yay={'yes' if have_yay() else 'no'}")
+    r = dict(l.split("=", 1) for l in read(f"{RUN_DIR}/restart").splitlines() if "=" in l)
+    out(f"restart={r.get('detail', '')}")
+    st = state()
+    out(f"last_sync={st.get('last_sync', '')}")
+    out(f"last_result={st.get('last_result', '')}")
+    out(f"undo={st.get('undo_title', '')}")
+    for d in s["devices"]:
+        out("device=" + "\t".join(clean(x) for x in (d["slot"], d["kind"], d["model"], d["vendor_name"],
+                                                     f"{d['vendor']}:{d['device']}", d["driver"], d["class_name"])))
+    for slot, opts in s["options"].items():
+        for o in opts:
+            out("option=" + "\t".join(clean(x) for x in (slot, o["id"], o["title"], o["detail"], o["kind"],
+                                                         ",".join(o["flags"]), " ".join(o["pkgs"]))))
+    for x in s["extras"]:
+        out("extra=" + "\t".join(clean(v) for v in (x["id"], x["title"], x["detail"], ",".join(x["flags"]),
+                                                    " ".join(x["pkgs"]), x["slot"])))
+    for k, pkgs, why in s["gaps"]:
+        out("gap=" + "\t".join((k, " ".join(pkgs), why)))
+    o, x = missing_recommended(s)
+    out(f"recommended_missing={len(o) + len(x) + len(s['gaps'])}")
+    names = {d["slot"]: d["model"] for d in s["devices"]}
+    for slot, opt in o:
+        out("todo=" + "\t".join(clean(v) for v in (f"{opt['title']} for {names.get(slot, slot)}",
+                                                    "graphics" if opt["graphics"] else "driver")))
+    for e in x:
+        out("todo=" + "\t".join((clean(e["title"]), "extra")))
+    for k, pkgs, _ in s["gaps"]:
+        out("todo=" + "\t".join((f"Drivers for {k}", "kernel")))
+
+
+# ---- installing --------------------------------------------------------------------------------------------
+
+MKINITCPIO = "/etc/mkinitcpio.conf"
+
+
+def set_kms_hook(want):
+    """The kms hook puts Nouveau into the initramfs, where it grabs an NVIDIA card before the NVIDIA driver can."""
+    text = read(MKINITCPIO)
+    m = re.search(r"^HOOKS=\((.*)\)", text, re.M)
+    if not m:
+        return False
+    hooks = m.group(1).split()
+    if want == ("kms" in hooks):
+        return False
+    if want:
+        i = hooks.index("modconf") + 1 if "modconf" in hooks else len(hooks)
+        hooks.insert(i, "kms")
+    else:
+        hooks.remove("kms")
+    if DRY:
+        out(f"RUN set HOOKS=({' '.join(hooks)}) in {MKINITCPIO}")
+        return True
+    new = text[:m.start()] + f"HOOKS=({' '.join(hooks)})" + text[m.end():]
+    with open(MKINITCPIO + ".stillo-drivers", "w") as f:
+        f.write(text)
+    with open(MKINITCPIO, "w") as f:
+        f.write(new)
+    log(f"mkinitcpio hooks: {' '.join(hooks)}")
+    return True
+
+
+def lock():
+    if DRY:
+        return
+    import fcntl
+    os.makedirs(RUN_DIR, exist_ok=True)
+    global _lockfile
+    _lockfile = open(f"{RUN_DIR}/lock", "w")
+    deadline = time.time() + 600
+    while True:
+        try:
+            fcntl.flock(_lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            if time.time() > deadline:
+                die("Another driver change is running.")
+            time.sleep(2)
+
+
+def start_job():
+    need_root()
+    lock()
+    if not DRY and not wait_for_pacman():
+        die("pacman is busy with something else.")
+
+
+def find_option(s, slot, oid):
+    for o in s["options"].get(slot, []):
+        if o["id"] == oid:
+            return o
+    die("That driver is not offered for this device.")
+
+
+def apply_option(s, slot, o, fraction=0.1):
+    dev = next((d for d in s["devices"] if d["slot"] == slot), {"model": slot, "vendor": ""})
+    if {"aur", "unavailable"} & set(o["flags"]):
+        die(f"{o['title']} is not in the package repositories.")
+    progress(fraction, f"Installing {o['title']} for {dev['model']}")
+    log(f"install {o['id']} for {slot}")
+    if o.get("mhwd"):
+        for old in o.get("replaces", []):
+            progress(fraction + 0.1, f"Removing {MHWD_TITLES.get(old, (old,))[0]}")
+            if not run(["mhwd", "-r", "pci", old]):
+                die(f"Could not remove {old}. Details are in {LOG}.")
+        if not run(["mhwd", "-f", "-i", "pci", o["mhwd"]] if "installed" in o["flags"] else ["mhwd", "-i", "pci", o["mhwd"]]):
+            for old in o.get("replaces", []):
+                run(["mhwd", "-i", "pci", old])
+            die(f"Could not install {o['title']}; the previous driver was put back. Details are in {LOG}.")
+    else:
+        if o["remove"]:
+            progress(fraction + 0.1, "Removing the previous driver")
+            if not run(["pacman", "-Rn", "--noconfirm", "--noprogressbar"] + o["remove"]):
+                die(f"Could not remove {' '.join(o['remove'])}: another package needs it. Details are in {LOG}.")
+        if not pacman_install(o["pkgs"], replace_conflicts=True):
+            die(f"Could not install {o['title']}. Details are in {LOG}.")
+        if dev["vendor"] == "10de" and o["graphics"] and "active" not in o["flags"]:
+            changed = set_kms_hook(o["id"] == "nouveau")
+            if changed:
+                progress(fraction + 0.5, "Rebuilding the start-up image")
+                run(["mkinitcpio", "-P"])
+    if o["graphics"] and "active" not in o["flags"]:
+        need_restart(f"{o['title']} is installed for {dev['model']}.")
+
+
+def apply_extras(xs, fraction=0.6):
+    pkgs = [p for x in xs for p in x["pkgs"]]
+    if not pkgs:
+        return
+    progress(fraction, "Installing " + ", ".join(x["title"] for x in xs))
+    log("extras " + " ".join(x["id"] for x in xs))
+    if not pacman_install(pkgs):
+        die(f"Could not install {' '.join(pkgs)}. Details are in {LOG}.")
+    for x in xs:
+        for unit in x["services"]:
+            run(["systemctl", "enable", "--now", unit], check=False)
+    if any(x["id"].endswith("ucode") or x["id"].startswith("fw-") or x["id"] == "sof-firmware" for x in xs):
+        need_restart("New firmware is used after a restart.")
+
+
+def apply_gaps(gs, fraction=0.8):
+    pkgs = [p for _, ps, _ in gs for p in ps]
+    if not pkgs:
+        return True
+    progress(fraction, "Adding drivers for " + ", ".join(k for k, _, _ in gs))
+    log("sync " + " ".join(pkgs))
+    ok = False
+    for attempt in range(3):  # another pacman may have taken the lock between the check and the call
+        if attempt:
+            time.sleep(30)
+            wait_for_pacman()
+        ok = pacman_install(pkgs)
+        if ok or DRY:
+            break
+    state_set(last_sync=int(time.time()), last_result="ok" if ok else "failed")
+    return ok
+
+
+def cmd_install(args):
+    if len(args) != 2:
+        die("Name a device and a driver.")
+    start_job()
+    s = survey()
+    o = find_option(s, args[0], args[1])
+    before = next((x for x in s["options"].get(args[0], []) if "installed" in x["flags"] and x["graphics"]), None)
+    if before and o["graphics"] and before["id"] != o["id"]:
+        state_set(undo_slot=args[0], undo_option=before["id"], undo_title=before["title"])
+    apply_option(s, args[0], o)
+    out("DONE")
+
+
+def cmd_undo():
+    st = state()
+    if not st.get("undo_option"):
+        die("There is no earlier driver to go back to.")
+    start_job()
+    s = survey()
+    slot, oid = st["undo_slot"], st["undo_option"]
+    o = find_option(s, slot, oid)
+    state_set(undo_slot="", undo_option="", undo_title="")
+    apply_option(s, slot, o)
+    print(f"{o['title']} is back. Restart with: systemctl reboot", file=sys.stderr)
+    out("DONE")
+
+
+def cmd_extra(ids):
+    start_job()
+    s = survey()
+    xs = [x for x in s["extras"] if x["id"] in ids]
+    if not xs:
+        die("Nothing to install.")
+    apply_extras(xs, 0.1)
+    out("DONE")
+
+
+def cmd_recommended():
+    start_job()
+    s = survey()
+    opts, xs = missing_recommended(s)
+    for i, (slot, o) in enumerate(opts):
+        apply_option(s, slot, o, 0.1 + 0.4 * i / max(len(opts), 1))
+    apply_extras(xs)
+    if not apply_gaps(gaps()):
+        die(f"Could not add the drivers for every kernel. Details are in {LOG}.")
+    out("DONE")
+
+
+def cmd_sync(quiet=False):
+    start_job()
+    gs = gaps()
+    if not gs:
+        if not quiet:
+            out("DONE")
+        return
+    if apply_gaps(gs):
+        if quiet:
+            kernels_text = ", ".join(k for k, _, _ in gs)
+            post_notice("synced", "Drivers added", f"The drivers for {kernels_text} were installed with the new kernel.")
+        out("DONE")
+    else:
+        post_notice("gap", "A kernel is missing its drivers",
+                    "Open Drivers in Settings before you start it: without them the screen may stay black.")
+        die(f"Could not add the drivers. Details are in {LOG}.")
+
+
+def cmd_set(args):
+    need_root()
+    if len(args) != 2 or args[0] not in ("auto_sync", "notify") or args[1] not in ("yes", "no"):
+        die("Use auto_sync or notify with yes or no.")
+    conf_set(*args)
+    out("DONE")
+
+
+def cmd_hook():
+    """pacman's hook after a kernel or driver changed. pacman still holds its lock, so the sync runs as a service
+    that waits for it."""
+    if chroot() or os.geteuid() != 0:
+        return
+    gs = gaps()
+    if not gs:
+        return
+    if conf()["auto_sync"] == "yes":
+        subprocess.call(["systemctl", "start", "--no-block", "stillo-drivers-sync.service"])
+        print(f":: Stillo Drivers will add the drivers for {', '.join(k for k, _, _ in gs)} once pacman is done.")
+    else:
+        print(f":: {', '.join(k for k, _, _ in gs)} lacks drivers the other kernels have. Open Settings > Drivers.")
+
+
+def cmd_scan():
+    """Boot and daily: a notice when something new is recommended (new hardware, a new kernel without drivers)."""
+    need_root()
+    if chroot():
+        return
+    s = survey()
+    opts, xs = missing_recommended(s)
+    items = [f"{slot}:{o['id']}" for slot, o in opts] + [x["id"] for x in xs] + [k for k, _, _ in s["gaps"]]
+    key = " ".join(sorted(items))
+    st = state()
+    state_set(last_scan=int(time.time()))
+    if not items:
+        state_set(notified="")
+        return
+    if key == st.get("notified", "") or conf()["notify"] != "yes":
+        return
+    state_set(notified=key)
+    if opts:
+        slot, o = opts[0]
+        dev = next(d for d in s["devices"] if d["slot"] == slot)
+        post_notice("recommended", "A driver is recommended", f"{o['title']} for {dev['model']}. Open Drivers to install it.")
+    elif s["gaps"]:
+        post_notice("gap", "A kernel is missing its drivers",
+                    f"{s['gaps'][0][0]} lacks {' '.join(s['gaps'][0][1])}. Open Drivers to add them.")
+    else:
+        post_notice("recommended", "Recommended for this computer", ", ".join(x["title"] for x in xs) + ".")
+
+
+def cmd_notify():
+    notice = f"{RUN_DIR}/notice"
+    n = dict(l.split("=", 1) for l in read(notice).splitlines() if "=" in l)
+    if not n.get("id"):
+        return
+    seen = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "stillo-drivers", "seen")
+    if read(seen) == n["id"]:
+        return
+    os.makedirs(os.path.dirname(seen), exist_ok=True)
+    with open(seen, "w") as f:
+        f.write(n["id"])
+    try:
+        answer = subprocess.run(["notify-send", "--app-name=Drivers", "--icon=preferences-system", "--urgency=low",
+                                 "--hint=string:desktop-entry:org.stillo.Settings", "--wait",
+                                 "--action=default=Open Drivers", "--action=open=Open Drivers",
+                                 n.get("title", "Drivers"), n.get("body", "")],
+                                capture_output=True, text=True).stdout.strip()
+    except OSError:
+        return
+    if answer in ("default", "open"):
+        os.execvp("stillo-settings", ["stillo-settings", "--page", "drivers"])
+
+
+def main():
+    global DRY
+    args = sys.argv[1:]
+    if args and args[0] == "--dry-run":
+        DRY = True
+        args = args[1:]
+    cmd, rest = (args[0], args[1:]) if args else ("", [])
+    if cmd == "status":
+        cmd_status()
+    elif cmd == "install":
+        cmd_install(rest)
+    elif cmd == "extra":
+        cmd_extra(rest)
+    elif cmd == "recommended":
+        cmd_recommended()
+    elif cmd == "undo":
+        cmd_undo()
+    elif cmd == "sync":
+        cmd_sync(quiet="--quiet" in rest)
+    elif cmd == "set":
+        cmd_set(rest)
+    elif cmd == "hook":
+        cmd_hook()
+    elif cmd == "scan":
+        cmd_scan()
+    elif cmd == "notify":
+        cmd_notify()
+    else:
+        print(__doc__)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

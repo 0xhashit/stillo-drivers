@@ -1,0 +1,11 @@
+[Unit]
+Description=Stillo Drivers: daily check for drivers that new kernels or hardware need
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=1d
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

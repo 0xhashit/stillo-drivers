@@ -1,0 +1,8 @@
+[Unit]
+Description=Stillo Drivers: notices for the signed-in person
+
+[Path]
+PathChanged=/run/stillo-drivers/notice
+
+[Install]
+WantedBy=default.target
