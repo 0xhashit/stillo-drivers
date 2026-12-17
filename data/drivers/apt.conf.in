@@ -1,0 +1,1 @@
+DPkg::Post-Invoke { "if test -x @LIBEXEC@/stillo-drivers; then @LIBEXEC@/stillo-drivers hook || true; fi"; };

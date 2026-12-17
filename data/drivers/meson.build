@@ -19,10 +19,15 @@ install_data('stillo-drivers-scan.timer', install_dir: systemd_system)
 configure_file(input: 'stillo-drivers-notify.service.in', output: 'stillo-drivers-notify.service',
                configuration: drivers_conf, install: true, install_dir: systemd_user)
 install_data('stillo-drivers-notify.path', install_dir: systemd_user)
-configure_file(input: '97-stillo-drivers.hook.in', output: '97-stillo-drivers.hook', configuration: drivers_conf,
-               install: true, install_dir: get_option('prefix') / 'share/libalpm/hooks')
+if system_backend == 'pacman'
+  configure_file(input: '97-stillo-drivers.hook.in', output: '97-stillo-drivers.hook', configuration: drivers_conf,
+                 install: true, install_dir: get_option('prefix') / 'share/libalpm/hooks')
+elif system_backend == 'apt'
+  configure_file(input: 'apt.conf.in', output: '80stillo-drivers', configuration: drivers_conf,
+                 install: true, install_dir: get_option('sysconfdir') / 'apt/apt.conf.d')
+endif
 configure_file(input: 'org.stillo.drivers.policy.in', output: 'org.stillo.drivers.policy', configuration: drivers_conf,
-               install: true, install_dir: get_option('datadir') / 'polkit-1/actions')
+                 install: true, install_dir: get_option('datadir') / 'polkit-1/actions')
 install_data('drivers.conf', install_dir: get_option('sysconfdir') / 'stillo')
 install_data('org.stillo.Drivers.desktop', install_dir: get_option('datadir') / 'applications')
 install_data('org.stillo.Drivers.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')

@@ -27,6 +27,7 @@ As anyone:
 import json
 import os
 import re
+import runpy
 import shlex
 import subprocess
 import sys
@@ -39,6 +40,8 @@ RUN_DIR = "/run/stillo-drivers"
 LOG = "/var/log/stillo-drivers.log"
 NVIDIA_GPUS = "/usr/share/nvidia-driver-assistant/supported-gpus/supported-gpus.json"
 
+PLATFORM = runpy.run_path(f"{LIBEXEC}/stillo-platform")["current"]()
+APT = PLATFORM["packages"] == "apt"
 DRY = False
 ROOT = ""  # a fake /sys and /proc for tests; never honoured as root
 FAKE_INSTALLED = FAKE_REPO = None
@@ -199,7 +202,13 @@ _installed = _repo = None
 def installed_set():
     global _installed
     if _installed is None:
-        text = read(FAKE_INSTALLED) if FAKE_INSTALLED else capture(["pacman", "-Qq"])
+        if FAKE_INSTALLED:
+            text = read(FAKE_INSTALLED)
+        elif APT:
+            rows = capture(["dpkg-query", "-W", "-f=${db:Status-Status} ${Package}\\n"])
+            text = " ".join(line[10:] for line in rows.splitlines() if line.startswith("installed "))
+        else:
+            text = capture(["pacman", "-Qq"])
         _installed = set(text.split())
     return _installed
 
@@ -207,7 +216,7 @@ def installed_set():
 def repo_set():
     global _repo
     if _repo is None:
-        text = read(FAKE_REPO) if FAKE_REPO else capture(["pacman", "-Slq"])
+        text = read(FAKE_REPO) if FAKE_REPO else capture(["apt-cache", "pkgnames"] if APT else ["pacman", "-Slq"])
         _repo = set(text.split())
     return _repo
 
@@ -221,13 +230,15 @@ def in_repo(pkg):
 
 
 def have_yay():
-    return any(os.access(f"{d}/yay", os.X_OK) for d in ("/usr/bin", "/usr/local/bin"))
+    return not APT and any(os.access(f"{d}/yay", os.X_OK) for d in ("/usr/bin", "/usr/local/bin"))
 
 
 KERNEL_RE = re.compile(r"^linux(-lts|-zen|-hardened|-rt|-rt-lts|\d+(-rt)?)?$")
 
 
 def kernels():
+    if APT:
+        return sorted(p[12:] for p in installed_set() if re.match(r"linux-image-[0-9]", p))
     return sorted(p for p in installed_set() if KERNEL_RE.match(p))
 
 
@@ -241,6 +252,23 @@ def wait_for_pacman():
             return True
         time.sleep(5)
     return False
+
+
+def install_packages(pkgs, replace_conflicts=False):
+    if APT:
+        if not pkgs or not all(re.fullmatch(r"[a-z0-9][a-z0-9.+-]*[a-z0-9]", p) for p in pkgs):
+            return False
+        argv = ["apt-get", "-o", "DPkg::Lock::Timeout=120", "-y"]
+        if not replace_conflicts:
+            argv += ["--no-remove"]
+        elif not DRY:
+            # A confirmed driver switch may replace the old driver stack only.
+            simulation = subprocess.run(argv + ["-s", "install", *pkgs], capture_output=True, text=True)
+            removed = re.findall(r"^Remv (\S+)", simulation.stdout, re.M)
+            if simulation.returncode or any(not re.match(r"^(libnvidia-|nvidia-|linux-(modules|objects|signatures)-nvidia-|xserver-xorg-video-nvidia)", p) for p in removed):
+                return False
+        return run(argv + ["install", *pkgs])
+    return pacman_install(pkgs, replace_conflicts)
 
 
 def pacman_install(pkgs, replace_conflicts=False):
@@ -624,7 +652,7 @@ def mhwd_options(dev, cfgs):
 def backend():
     if FORCE_BACKEND in ("stillo", "mhwd", "mhwd-fake"):
         return "mhwd" if FORCE_BACKEND.startswith("mhwd") else "stillo"
-    return "mhwd" if os.access("/usr/bin/mhwd", os.X_OK) else "stillo"
+    return PLATFORM["drivers"]
 
 
 # ---- extras ------------------------------------------------------------------------------------------------
@@ -734,7 +762,12 @@ DKMS_DRIVER = re.compile(r"nvidia|broadcom|r8168|r8125|virtualbox|v4l2loopback|z
 
 
 def gaps():
-    """[(kernel, [packages], why)]: driver modules that one kernel has and another lacks."""
+    """Driver modules or matching headers missing from installed kernels."""
+    if APT:
+        if not any(pkg.endswith("-dkms") or pkg.startswith("nvidia-dkms-") for pkg in installed_set()):
+            return []
+        return [(k, ["linux-headers-" + k], "Headers for DKMS drivers") for k in kernels()
+                if not installed("linux-headers-" + k) and in_repo("linux-headers-" + k)]
     result = []
     ks = kernels()
     inst = installed_set()
@@ -765,9 +798,60 @@ def gaps():
 
 # ---- the whole picture -------------------------------------------------------------------------------------
 
+def ubuntu_choices(text):
+    """Match the final PCI address in each ubuntu-drivers devices block, even behind a PCI bridge."""
+    choices = {}
+    slot = ""
+    for line in text.splitlines():
+        if line.startswith("=="):
+            slots = re.findall(r"/([0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])(?=/|\s|$)", line)
+            slot = slots[-1] if slots else ""
+        m = re.match(r"driver\s*:\s*([a-z0-9][a-z0-9.+-]*)\s+-\s+(.*)", line.strip())
+        if m and slot and not m[1].endswith("-builtin"):
+            choices.setdefault(slot, []).append((m[1], "recommended" in m[2], "non-free" in m[2]))
+    return choices
+
+
+def apt_survey(be, pci, usb):
+    devices = pci + usb
+    choices, opts, xs = {}, {}, []
+    if be == "ubuntu":
+        choices = ubuntu_choices(capture(["ubuntu-drivers", "devices"]))
+    elif any(d["kind"] == "gpu" and d["vendor"] == "10de" for d in pci):
+        match = re.search(r"^\s*(nvidia(?:-tesla-\d+)?-driver)\s*$", capture(["nvidia-detect"]), re.M)
+        if match:
+            choices = {d["slot"]: [(match[1], True, True)] for d in pci if d["vendor"] == "10de" and d["kind"] == "gpu"}
+    for d in pci:
+        slot = d["slot"]
+        for name, recommended, proprietary in choices.get(slot, []):
+            active = installed(name) and bool(d["driver"])
+            detail = "Recommended by the distribution." if recommended else "Alternative driver."
+            if PLATFORM["secure_boot"] and proprietary:
+                detail += " Secure Boot may require key enrollment on restart."
+            opts.setdefault(slot, []).append(option(name, name, detail,
+                "proprietary" if proprietary else "open", [name], recommended=recommended,
+                active=active, graphics=d["kind"] == "gpu"))
+    if be == "ubuntu":
+        xs.append(extra("fw-linux", "Device firmware", "Firmware for graphics, networking and sound.", ["linux-firmware"]))
+    else:
+        vendors = {"1002": "firmware-amd-graphics", "10ec": "firmware-realtek", "14e4": "firmware-brcm80211",
+                   "168c": "firmware-atheros", "8086": "firmware-iwlwifi"}
+        for vendor, name in vendors.items():
+            if any(d["vendor"] == vendor and (d["kind"] == "wifi" or
+                   (vendor != "8086" and d["kind"] in ("gpu", "ethernet"))) for d in pci):
+                xs.append(extra("fw-" + vendor, name, "Device firmware from Debian.", [name]))
+    vendor, model = cpu()
+    if virt() == "none" and vendor in ("GenuineIntel", "AuthenticAMD"):
+        name = "intel-microcode" if vendor == "GenuineIntel" else "amd64-microcode"
+        xs.append(extra("cpu-ucode", "Processor updates", model, [name]))
+    return {"backend": be, "devices": devices, "options": opts, "extras": xs, "gaps": gaps(), "cpu": (vendor, model)}
+
+
 def survey():
     be = backend()
     pci = pci_devices()
+    if APT:
+        return apt_survey(be, pci, usb_devices())
     usb = usb_devices()
     gpus = [d for d in pci if d["kind"] == "gpu"]
     cfgs = mhwd_configs() if be == "mhwd" else {}
@@ -894,7 +978,7 @@ def lock():
 def start_job():
     need_root()
     lock()
-    if not DRY and not wait_for_pacman():
+    if not APT and not DRY and not wait_for_pacman():
         die("pacman is busy with something else.")
 
 
@@ -925,9 +1009,9 @@ def apply_option(s, slot, o, fraction=0.1):
             progress(fraction + 0.1, "Removing the previous driver")
             if not run(["pacman", "-Rn", "--noconfirm", "--noprogressbar"] + o["remove"]):
                 die(f"Could not remove {' '.join(o['remove'])}: another package needs it. Details are in {LOG}.")
-        if not pacman_install(o["pkgs"], replace_conflicts=True):
+        if not install_packages(o["pkgs"], replace_conflicts=True):
             die(f"Could not install {o['title']}. Details are in {LOG}.")
-        if dev["vendor"] == "10de" and o["graphics"] and "active" not in o["flags"]:
+        if not APT and dev["vendor"] == "10de" and o["graphics"] and "active" not in o["flags"]:
             changed = set_kms_hook(o["id"] == "nouveau")
             if changed:
                 progress(fraction + 0.5, "Rebuilding the start-up image")
@@ -942,7 +1026,7 @@ def apply_extras(xs, fraction=0.6):
         return
     progress(fraction, "Installing " + ", ".join(x["title"] for x in xs))
     log("extras " + " ".join(x["id"] for x in xs))
-    if not pacman_install(pkgs):
+    if not install_packages(pkgs):
         die(f"Could not install {' '.join(pkgs)}. Details are in {LOG}.")
     for x in xs:
         for unit in x["services"]:
@@ -961,8 +1045,9 @@ def apply_gaps(gs, fraction=0.8):
     for attempt in range(3):  # another pacman may have taken the lock between the check and the call
         if attempt:
             time.sleep(30)
-            wait_for_pacman()
-        ok = pacman_install(pkgs)
+            if not APT:
+                wait_for_pacman()
+        ok = install_packages(pkgs)
         if ok or DRY:
             break
     state_set(last_sync=int(time.time()), last_result="ok" if ok else "failed")
@@ -990,8 +1075,8 @@ def cmd_undo():
     s = survey()
     slot, oid = st["undo_slot"], st["undo_option"]
     o = find_option(s, slot, oid)
-    state_set(undo_slot="", undo_option="", undo_title="")
     apply_option(s, slot, o)
+    state_set(undo_slot="", undo_option="", undo_title="")
     print(f"{o['title']} is back. Restart with: systemctl reboot", file=sys.stderr)
     out("DONE")
 
@@ -1045,16 +1130,15 @@ def cmd_set(args):
 
 
 def cmd_hook():
-    """pacman's hook after a kernel or driver changed. pacman still holds its lock, so the sync runs as a service
-    that waits for it."""
-    if chroot() or os.geteuid() != 0:
+    """The package manager still holds its lock. Start synchronization asynchronously."""
+    if chroot() or os.geteuid() != 0 or PLATFORM["live"]:
         return
     gs = gaps()
     if not gs:
         return
     if conf()["auto_sync"] == "yes":
         subprocess.call(["systemctl", "start", "--no-block", "stillo-drivers-sync.service"])
-        print(f":: Stillo Drivers will add the drivers for {', '.join(k for k, _, _ in gs)} once pacman is done.")
+        print(f":: Stillo Drivers will add the drivers for {', '.join(k for k, _, _ in gs)} once the package manager finishes.")
     else:
         print(f":: {', '.join(k for k, _, _ in gs)} lacks drivers the other kernels have. Open Settings > Drivers.")
 
@@ -1112,6 +1196,9 @@ def cmd_notify():
 
 def main():
     global DRY
+    if PLATFORM["packages"] == "unknown":
+        die("Cannot identify a supported package manager.")
+    os.environ.update(LC_ALL="C", PATH="/usr/sbin:/usr/bin:/sbin:/bin", DEBIAN_FRONTEND="noninteractive")
     args = sys.argv[1:]
     if args and args[0] == "--dry-run":
         DRY = True
