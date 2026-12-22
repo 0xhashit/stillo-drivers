@@ -2,15 +2,19 @@
 
 # Stillo Drivers
 
-Finds the hardware, recommends and installs the drivers it needs (Manjaro's mhwd where it exists, Stillo's own rules on Arch) and keeps kernel modules in step with every installed kernel through a pacman hook. Its page is Settings > Drivers. If a new graphics driver leaves the screen black, `sudo stillo-drivers undo` from a text console goes back.
+Finds the hardware, recommends and installs the drivers it needs (Manjaro's mhwd where it exists, Stillo's own rules on Arch, Ubuntu Drivers on Ubuntu and Debian's driver and firmware packages on Debian) and keeps kernel modules in step with every installed kernel through a package manager hook. Its page is Settings > Drivers. If a new graphics driver leaves the screen black, `sudo stillo-drivers undo` from a text console goes back.
 
 ![Settings > Drivers](docs/readme/st-drivers.webp)
 
 ## Install
 
-On Arch Linux or Manjaro, add Stillo's signed pacman repository once ([four steps on stillo.org](https://stillo.org/packages.html)), then:
+Add Stillo's signed package repository once ([steps on stillo.org](https://stillo.org/packages.html)), then install the package. On Arch Linux or Manjaro:
 
     sudo pacman -S stillo-drivers
+
+On Ubuntu 24.04, Ubuntu 26.04 or Debian 13 (64-bit PCs):
+
+    sudo apt install stillo-drivers
 
 [Stillo Linux](https://github.com/0xhashit/stillo-linux) comes with it.
 
